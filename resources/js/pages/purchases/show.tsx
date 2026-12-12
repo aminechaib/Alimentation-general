@@ -19,6 +19,7 @@ interface PurchaseItem {
     quantity: string;
     received_quantity: string;
     unit_cost: string;
+    selling_price: string | null;
     discount: string;
     total: string;
     product?: { id: number; name: string; barcode: string | null } | null;
@@ -105,6 +106,7 @@ export default function PurchaseShow({ purchase, canReceive }: { purchase: Purch
                                         <TableHead className="text-right">Qté</TableHead>
                                         <TableHead className="text-right">Reçu</TableHead>
                                         <TableHead className="text-right">Coût</TableHead>
+                                        <TableHead className="text-right">Prix vente</TableHead>
                                         <TableHead className="text-right">Total</TableHead>
                                     </TableRow>
                                 </TableHeader>
@@ -123,6 +125,9 @@ export default function PurchaseShow({ purchase, canReceive }: { purchase: Purch
                                             <TableCell className="text-right tabular-nums">{formatQuantity(item.quantity)}</TableCell>
                                             <TableCell className="text-right tabular-nums">{formatQuantity(item.received_quantity)}</TableCell>
                                             <TableCell className="text-right tabular-nums">{formatCurrency(item.unit_cost, currency)}</TableCell>
+                                            <TableCell className="text-right tabular-nums">
+                                                {item.selling_price !== null ? formatCurrency(item.selling_price, currency) : '—'}
+                                            </TableCell>
                                             <TableCell className="text-right font-medium tabular-nums">
                                                 {formatCurrency(item.total, currency)}
                                             </TableCell>

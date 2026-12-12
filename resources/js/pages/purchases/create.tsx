@@ -33,6 +33,7 @@ interface Line {
     name: string;
     quantity: string;
     unit_cost: string;
+    selling_price: string;
     discount: string;
 }
 
@@ -68,7 +69,10 @@ export default function PurchaseCreate({ suppliers }: { suppliers: Supplier[] })
     const addProduct = (p: SearchProduct) => {
         setLines((prev) => {
             if (prev.some((l) => l.product_id === p.id)) return prev;
-            return [...prev, { product_id: p.id, name: p.name, quantity: '1', unit_cost: p.purchase_price, discount: '0' }];
+            return [
+                ...prev,
+                { product_id: p.id, name: p.name, quantity: '1', unit_cost: p.purchase_price, selling_price: p.selling_price, discount: '0' },
+            ];
         });
         setResults([]);
         setQuery('');
@@ -99,6 +103,7 @@ export default function PurchaseCreate({ suppliers }: { suppliers: Supplier[] })
                     product_id: l.product_id,
                     quantity: Number(l.quantity),
                     unit_cost: Number(l.unit_cost),
+                    selling_price: l.selling_price === '' ? null : Number(l.selling_price),
                     discount: Number(l.discount || 0),
                 })),
             },
@@ -157,7 +162,10 @@ export default function PurchaseCreate({ suppliers }: { suppliers: Supplier[] })
                                                     <span className="font-medium">{p.name}</span>
                                                     <span className="text-muted-foreground ml-2 text-xs">{p.barcode}</span>
                                                 </span>
-                                                <span className="text-xs">{formatCurrency(p.purchase_price, currency)}</span>
+                                                <span className="text-right text-xs">
+                                                    <div>Achat {formatCurrency(p.purchase_price, currency)}</div>
+                                                    <div className="text-muted-foreground">Vente {formatCurrency(p.selling_price, currency)}</div>
+                                                </span>
                                             </button>
                                         ))}
                                     </div>
@@ -173,6 +181,7 @@ export default function PurchaseCreate({ suppliers }: { suppliers: Supplier[] })
                                             <TableHead>Produit</TableHead>
                                             <TableHead className="w-24">Qté</TableHead>
                                             <TableHead className="w-28">Coût unit.</TableHead>
+                                            <TableHead className="w-28">Prix vente</TableHead>
                                             <TableHead className="w-24">Remise</TableHead>
                                             <TableHead className="text-right">Total</TableHead>
                                             <TableHead />
@@ -199,6 +208,16 @@ export default function PurchaseCreate({ suppliers }: { suppliers: Supplier[] })
                                                         min="0"
                                                         value={l.unit_cost}
                                                         onChange={(e) => updateLine(l.product_id, { unit_cost: e.target.value })}
+                                                        className="h-9"
+                                                    />
+                                                </TableCell>
+                                                <TableCell>
+                                                    <Input
+                                                        type="number"
+                                                        step="0.01"
+                                                        min="0"
+                                                        value={l.selling_price}
+                                                        onChange={(e) => updateLine(l.product_id, { selling_price: e.target.value })}
                                                         className="h-9"
                                                     />
                                                 </TableCell>

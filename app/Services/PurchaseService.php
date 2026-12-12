@@ -38,6 +38,9 @@ class PurchaseService
                 }
                 $quantity = (float) ($item['quantity'] ?? 0);
                 $unitCost = (float) ($item['unit_cost'] ?? 0);
+                $sellingPrice = array_key_exists('selling_price', $item) && $item['selling_price'] !== null && $item['selling_price'] !== ''
+                    ? (float) $item['selling_price']
+                    : null;
                 $lineDiscount = max(0, (float) ($item['discount'] ?? 0));
                 if ($quantity <= 0) {
                     throw ValidationException::withMessages(["items.$index" => 'Quantité invalide.']);
@@ -45,13 +48,16 @@ class PurchaseService
                 if ($unitCost < 0) {
                     throw ValidationException::withMessages(["items.$index" => 'Prix d\'achat invalide.']);
                 }
+                if ($sellingPrice !== null && $sellingPrice < 0) {
+                    throw ValidationException::withMessages(["items.$index" => 'Prix de vente invalide.']);
+                }
                 $lineSubtotal = round($quantity * $unitCost, 2);
                 $lineTotal = round($lineSubtotal - $lineDiscount, 2);
                 if ($lineTotal < 0) {
                     throw ValidationException::withMessages(["items.$index" => 'Remise supérieure au montant.']);
                 }
                 $subtotal += $lineSubtotal;
-                $prepared[] = compact('product', 'quantity', 'unitCost', 'lineDiscount', 'lineTotal');
+                $prepared[] = compact('product', 'quantity', 'unitCost', 'sellingPrice', 'lineDiscount', 'lineTotal');
             }
 
             $globalDiscount = max(0, (float) ($data['discount'] ?? 0));
@@ -83,6 +89,7 @@ class PurchaseService
                     'quantity' => $row['quantity'],
                     'received_quantity' => 0,
                     'unit_cost' => $row['unitCost'],
+                    'selling_price' => $row['sellingPrice'],
                     'discount' => $row['lineDiscount'],
                     'total' => $row['lineTotal'],
                 ]);
@@ -150,7 +157,11 @@ class PurchaseService
                     $userId,
                 );
 
-                $product->update(['purchase_price' => (float) $item->unit_cost]);
+                $updates = ['purchase_price' => (float) $item->unit_cost];
+                if ($item->selling_price !== null) {
+                    $updates['selling_price'] = (float) $item->selling_price;
+                }
+                $product->update($updates);
 
                 $item->received_quantity = (float) $item->received_quantity + $toReceive;
                 $item->save();
