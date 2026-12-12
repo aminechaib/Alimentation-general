@@ -36,6 +36,8 @@ Route::middleware(['auth'])->group(function () {
         Route::get('pos/products', [PosController::class, 'products'])->name('pos.products');
         Route::get('pos/lookup', [PosController::class, 'lookup'])->name('pos.lookup');
         Route::post('pos/checkout', [PosController::class, 'checkout'])->name('pos.checkout');
+        Route::post('pos/drafts', [PosController::class, 'saveDraft'])->name('pos.drafts.save');
+        Route::delete('pos/drafts/{sale}', [PosController::class, 'destroyDraft'])->name('pos.drafts.destroy');
     });
 
     Route::post('pos/allow-negative-stock', [PosController::class, 'toggleNegativeStock'])

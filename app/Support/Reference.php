@@ -14,12 +14,27 @@ class Reference
     {
         $date = $date ?: now();
         $base = $prefix.'-'.$date->format('Ymd').'-';
-        $sequence = $modelClass::query()->where('reference', 'like', $base.'%')->count() + 1;
+
+        $query = $modelClass::query();
+        if (method_exists($modelClass, 'withTrashed')) {
+            $query = $modelClass::withTrashed();
+        }
+
+        $last = (clone $query)
+            ->where('reference', 'like', $base.'%')
+            ->orderByDesc('reference')
+            ->value('reference');
+
+        $sequence = 1;
+        if (is_string($last) && preg_match('/(\d+)$/', $last, $m)) {
+            $sequence = ((int) $m[1]) + 1;
+        }
 
         do {
             $reference = $base.str_pad((string) $sequence, 5, '0', STR_PAD_LEFT);
             $sequence++;
-        } while ($modelClass::query()->where('reference', $reference)->exists());
+            $exists = (clone $query)->where('reference', $reference)->exists();
+        } while ($exists);
 
         return $reference;
     }

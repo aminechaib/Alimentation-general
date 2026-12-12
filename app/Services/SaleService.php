@@ -23,7 +23,7 @@ class SaleService
      * Create a completed sale atomically: snapshot prices, deduct stock,
      * record movements, payments and cash movements.
      *
-     * @param  array{items: array<int, array<string, mixed>>, discount?: float, payments?: array<int, array<string, mixed>>, customer_id?: int|null, cash_register_session_id?: int|null, notes?: string|null, sold_at?: string|null}  $data
+     * @param  array{items: array<int, array<string, mixed>>, discount?: float, payments?: array<int, array<string, mixed>>, customer_id?: int|null, cash_register_session_id?: int|null, notes?: string|null, sold_at?: string|null, draft_id?: int|null}  $data
      */
     public function create(array $data, ?int $userId = null): Sale
     {
@@ -34,6 +34,8 @@ class SaleService
         $allowNegative = (string) Setting::get('allow_negative_stock', '0') === '1';
 
         return DB::transaction(function () use ($data, $userId, $canDiscount, $allowNegative) {
+            $draft = $this->resolveDraft($data, $userId);
+
             $items = collect($data['items'] ?? []);
             if ($items->isEmpty()) {
                 throw ValidationException::withMessages(['items' => 'Le panier est vide.']);
@@ -122,8 +124,9 @@ class SaleService
             }
 
             $soldAt = isset($data['sold_at']) ? Carbon::parse($data['sold_at']) : now();
-            $sale = Sale::create([
-                'reference' => Reference::next('VTE', Sale::class, $soldAt),
+            $sale = $draft ?? new Sale();
+            $sale->fill([
+                'reference' => $sale->reference ?: Reference::next('VTE', Sale::class, $soldAt),
                 'user_id' => $userId,
                 'customer_id' => $customer?->id,
                 'cash_register_session_id' => $data['cash_register_session_id'] ?? null,
@@ -139,6 +142,10 @@ class SaleService
                 'notes' => $data['notes'] ?? null,
                 'sold_at' => $soldAt,
             ]);
+            $sale->save();
+
+            $sale->items()->delete();
+            $sale->payments()->delete();
 
             foreach ($prepared as $row) {
                 /** @var Product $product */
@@ -199,6 +206,140 @@ class SaleService
 
             return $sale->fresh(['items', 'payments', 'user', 'customer']);
         });
+    }
+
+    /**
+     * @param  array{items?: array<int, array<string, mixed>>, discount?: float, customer_id?: int|null, cash_register_session_id?: int|null, notes?: string|null, draft_id?: int|null}  $data
+     */
+    public function saveDraft(array $data, ?int $userId = null, ?Sale $draft = null): Sale
+    {
+        $userId ??= auth()->id();
+        $user = auth()->user();
+        $canDiscount = $user?->can('sales.discount') ?? false;
+
+        return DB::transaction(function () use ($data, $userId, $canDiscount, $draft) {
+            if (! $draft && ! empty($data['draft_id'])) {
+                $draft = Sale::query()->whereKey($data['draft_id'])->lockForUpdate()->first();
+            }
+            if ($draft && $draft->status !== 'draft') {
+                throw ValidationException::withMessages(['draft_id' => 'Cette vente n\'est plus un brouillon.']);
+            }
+            if ($draft && $userId && $draft->user_id !== $userId && ! (auth()->user()?->can('sales.view_all') ?? false)) {
+                abort(403);
+            }
+
+            $items = collect($data['items'] ?? []);
+            $productIds = $items->pluck('product_id')->filter()->unique()->values();
+            $products = $productIds->isEmpty() ? collect() : Product::query()->whereIn('id', $productIds)->get()->keyBy('id');
+
+            $subtotal = 0.0;
+            $discountTotal = 0.0;
+            $prepared = [];
+            foreach ($items as $item) {
+                $product = $products->get($item['product_id'] ?? null);
+                if (! $product || ! $product->is_active) {
+                    continue;
+                }
+                $quantity = (float) ($item['quantity'] ?? 0);
+                if ($quantity <= 0) {
+                    continue;
+                }
+                $unitPrice = (float) $product->selling_price;
+                if ($canDiscount && isset($item['unit_price']) && (float) $item['unit_price'] >= 0) {
+                    $unitPrice = (float) $item['unit_price'];
+                }
+                $lineDiscount = $canDiscount ? max(0, (float) ($item['discount'] ?? 0)) : 0.0;
+                $lineSubtotal = round($unitPrice * $quantity, 2);
+                $lineTotal = max(0, round($lineSubtotal - $lineDiscount, 2));
+                $subtotal += $lineSubtotal;
+                $discountTotal += $lineDiscount;
+                $prepared[] = [
+                    'product' => $product,
+                    'quantity' => $quantity,
+                    'unit_price' => $unitPrice,
+                    'purchase_price' => (float) $product->purchase_price,
+                    'discount' => $lineDiscount,
+                    'total' => $lineTotal,
+                ];
+            }
+
+            $globalDiscount = $canDiscount ? max(0, (float) ($data['discount'] ?? 0)) : 0.0;
+            $discount = round($discountTotal + $globalDiscount, 2);
+            $subtotal = round($subtotal, 2);
+            $total = max(0, round($subtotal - $discount, 2));
+
+            $sale = $draft ?? new Sale();
+            $sale->fill([
+                'reference' => $sale->reference ?: Reference::next('VTE', Sale::class),
+                'user_id' => $sale->user_id ?: $userId,
+                'customer_id' => $data['customer_id'] ?? null,
+                'cash_register_session_id' => $data['cash_register_session_id'] ?? null,
+                'subtotal' => $subtotal,
+                'discount' => $discount,
+                'total' => $total,
+                'paid_amount' => 0,
+                'change_amount' => 0,
+                'payment_method' => 'cash',
+                'status' => 'draft',
+                'total_cost' => 0,
+                'profit' => 0,
+                'notes' => $data['notes'] ?? null,
+                'sold_at' => $sale->sold_at ?? now(),
+            ]);
+            $sale->save();
+
+            $sale->items()->delete();
+            foreach ($prepared as $row) {
+                $product = $row['product'];
+                SaleItem::create([
+                    'sale_id' => $sale->id,
+                    'product_id' => $product->id,
+                    'product_name' => $product->name,
+                    'barcode' => $product->barcode,
+                    'unit_label' => $product->unit?->symbol,
+                    'quantity' => $row['quantity'],
+                    'unit_price' => $row['unit_price'],
+                    'purchase_price' => $row['purchase_price'],
+                    'discount' => $row['discount'],
+                    'total' => $row['total'],
+                ]);
+            }
+
+            return $sale->fresh(['items.product:id,name,barcode,selling_price,wholesale_price,stock_quantity,unit_id,category_id,is_active', 'items.product.unit:id,symbol', 'items.product.category:id,name', 'customer:id,name,balance,credit_limit']);
+        });
+    }
+
+    public function discardDraft(Sale $sale, ?int $userId = null): void
+    {
+        $userId ??= auth()->id();
+        if ($sale->status !== 'draft') {
+            throw ValidationException::withMessages(['sale' => 'Seul un brouillon peut être supprimé.']);
+        }
+        if ($sale->user_id !== $userId && ! (auth()->user()?->can('sales.view_all') ?? false)) {
+            abort(403);
+        }
+        $sale->items()->delete();
+        $sale->forceDelete();
+    }
+
+    /**
+     * @param  array<string, mixed>  $data
+     */
+    private function resolveDraft(array $data, ?int $userId): ?Sale
+    {
+        if (empty($data['draft_id'])) {
+            return null;
+        }
+
+        $draft = Sale::query()->whereKey($data['draft_id'])->lockForUpdate()->first();
+        if (! $draft || $draft->status !== 'draft') {
+            throw ValidationException::withMessages(['draft_id' => 'Le brouillon de vente est introuvable.']);
+        }
+        if ($userId && $draft->user_id !== $userId && ! (auth()->user()?->can('sales.view_all') ?? false)) {
+            abort(403);
+        }
+
+        return $draft;
     }
 
     public function cancel(Sale $sale, string $reason, ?int $userId = null): Sale

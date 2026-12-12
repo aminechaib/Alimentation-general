@@ -33,6 +33,13 @@ class PosController extends Controller
             ->latest('opened_at')
             ->first();
 
+        $drafts = Sale::query()
+            ->where('status', 'draft')
+            ->where('user_id', $user->id)
+            ->with(['items.product:id,name,barcode,selling_price,wholesale_price,stock_quantity,unit_id,category_id,is_active', 'items.product.unit:id,symbol', 'items.product.category:id,name', 'customer:id,name,balance,credit_limit'])
+            ->latest('updated_at')
+            ->get();
+
         return Inertia::render('pos/index', [
             'categories' => Category::query()->where('is_active', true)->orderBy('name')->get(['id', 'name']),
             'customers' => Customer::query()->where('is_active', true)->orderBy('name')->get(['id', 'name', 'balance', 'credit_limit']),
@@ -43,6 +50,7 @@ class PosController extends Controller
             'canToggleNegativeStock' => $user->can('settings.manage'),
             'canDiscount' => $user->can('sales.discount'),
             'currency' => \App\Models\Setting::get('currency', 'DZD'),
+            'drafts' => $drafts->map(fn (Sale $sale) => $this->serializeDraft($sale))->values(),
         ]);
     }
 
@@ -81,6 +89,7 @@ class PosController extends Controller
     public function checkout(Request $request, SaleService $service): JsonResponse
     {
         $data = $request->validate([
+            'draft_id' => ['nullable', 'integer', 'exists:sales,id'],
             'items' => ['required', 'array', 'min:1'],
             'items.*.product_id' => ['required', 'exists:products,id'],
             'items.*.quantity' => ['required', 'numeric', 'gt:0'],
@@ -102,6 +111,85 @@ class PosController extends Controller
             'sale' => $sale->load(['items', 'payments', 'user:id,name', 'customer:id,name']),
             'receipt_url' => route('sales.receipt', $sale),
         ], 201);
+    }
+
+    public function saveDraft(Request $request, SaleService $service): JsonResponse
+    {
+        $data = $request->validate([
+            'draft_id' => ['nullable', 'integer', 'exists:sales,id'],
+            'items' => ['nullable', 'array'],
+            'items.*.product_id' => ['required', 'exists:products,id'],
+            'items.*.quantity' => ['required', 'numeric', 'gt:0'],
+            'items.*.unit_price' => ['nullable', 'numeric', 'min:0'],
+            'items.*.discount' => ['nullable', 'numeric', 'min:0'],
+            'discount' => ['nullable', 'numeric', 'min:0'],
+            'customer_id' => ['nullable', 'exists:customers,id'],
+            'cash_register_session_id' => ['nullable', 'exists:cash_register_sessions,id'],
+            'notes' => ['nullable', 'string'],
+        ]);
+
+        $draft = $service->saveDraft($data, $request->user()->id);
+
+        return response()->json(['draft' => $this->serializeDraft($draft)]);
+    }
+
+    public function destroyDraft(Request $request, Sale $sale, SaleService $service): JsonResponse
+    {
+        $service->discardDraft($sale, $request->user()->id);
+
+        return response()->json(['ok' => true]);
+    }
+
+    private function serializeDraft(Sale $sale): array
+    {
+        $sale->loadMissing(['items.product.unit:id,symbol', 'items.product.category:id,name', 'customer:id,name,balance,credit_limit']);
+
+        return [
+            'id' => $sale->id,
+            'reference' => $sale->reference,
+            'status' => $sale->status,
+            'customer_id' => $sale->customer_id,
+            'cash_register_session_id' => $sale->cash_register_session_id,
+            'discount' => (float) $sale->discount,
+            'total' => (float) $sale->total,
+            'notes' => $sale->notes,
+            'updated_at' => $sale->updated_at?->toIso8601String(),
+            'customer' => $sale->customer ? [
+                'id' => $sale->customer->id,
+                'name' => $sale->customer->name,
+                'balance' => (string) $sale->customer->balance,
+                'credit_limit' => (string) $sale->customer->credit_limit,
+            ] : null,
+            'items' => $sale->items->map(function ($item) {
+                $product = $item->product;
+                return [
+                    'id' => $item->id,
+                    'product_id' => $item->product_id,
+                    'quantity' => (float) $item->quantity,
+                    'unit_price' => (float) $item->unit_price,
+                    'discount' => (float) $item->discount,
+                    'product' => $product ? [
+                        'id' => $product->id,
+                        'name' => $product->name,
+                        'barcode' => $product->barcode,
+                        'selling_price' => (float) $product->selling_price,
+                        'wholesale_price' => $product->wholesale_price !== null ? (float) $product->wholesale_price : null,
+                        'stock_quantity' => (float) $product->stock_quantity,
+                        'unit' => $product->unit?->symbol,
+                        'category' => $product->category?->name,
+                    ] : [
+                        'id' => $item->product_id,
+                        'name' => $item->product_name,
+                        'barcode' => $item->barcode,
+                        'selling_price' => (float) $item->unit_price,
+                        'wholesale_price' => null,
+                        'stock_quantity' => 0,
+                        'unit' => $item->unit_label,
+                        'category' => null,
+                    ],
+                ];
+            })->values(),
+        ];
     }
 
     public function toggleNegativeStock(Request $request): JsonResponse

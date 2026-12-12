@@ -41,6 +41,24 @@ interface Session {
     register?: { name: string };
 }
 
+interface DraftItem {
+    id: number;
+    product_id: number;
+    quantity: number;
+    unit_price: number;
+    discount: number;
+    product: Product;
+}
+
+interface DraftSale {
+    id: number;
+    reference: string;
+    customer_id: number | null;
+    discount: number;
+    total: number;
+    items: DraftItem[];
+}
+
 interface Props {
     categories: { id: number; name: string }[];
     customers: { id: number; name: string; balance: string; credit_limit: string }[];
@@ -50,12 +68,14 @@ interface Props {
     allowNegativeStock: boolean;
     canToggleNegativeStock: boolean;
     currency: string;
+    drafts?: DraftSale[];
 }
 
 type PayMode = 'cash' | 'card' | 'credit';
 
 interface Ticket {
     id: string;
+    dbId: number | null;
     cart: CartLine[];
     globalDiscount: string;
     customerId: string;
@@ -63,57 +83,30 @@ interface Ticket {
     cashReceived: string;
 }
 
-const POS_TICKETS_STORAGE_KEY = 'pos-open-tickets-v1';
-
-interface SavedTicketState {
-    tickets: Ticket[];
-    activeId: string;
-}
-
-function loadSavedTickets(): SavedTicketState {
-    const fallback = makeTicket();
-    if (typeof window === 'undefined') return { tickets: [fallback], activeId: fallback.id };
-
-    try {
-        const raw = window.localStorage.getItem(POS_TICKETS_STORAGE_KEY);
-        if (!raw) return { tickets: [fallback], activeId: fallback.id };
-
-        const saved = JSON.parse(raw) as Partial<SavedTicketState>;
-        const validTickets = Array.isArray(saved.tickets)
-            ? saved.tickets.filter((ticket): ticket is Ticket =>
-                Boolean(
-                    ticket &&
-                    typeof ticket.id === 'string' &&
-                    Array.isArray(ticket.cart) &&
-                    typeof ticket.globalDiscount === 'string' &&
-                    typeof ticket.customerId === 'string' &&
-                    ['cash', 'card', 'credit'].includes(ticket.payMode) &&
-                    typeof ticket.cashReceived === 'string'
-                )
-            )
-            : [];
-
-        if (validTickets.length === 0) return { tickets: [fallback], activeId: fallback.id };
-
-        const activeId = validTickets.some((ticket) => ticket.id === saved.activeId)
-            ? saved.activeId as string
-            : validTickets[0].id;
-
-        return { tickets: validTickets, activeId };
-    } catch {
-        return { tickets: [fallback], activeId: fallback.id };
-    }
-}
-
-function makeTicket(): Ticket {
+function makeTicket(draft?: DraftSale): Ticket {
     return {
-        id: typeof crypto !== 'undefined' && 'randomUUID' in crypto ? crypto.randomUUID() : Math.random().toString(36).slice(2),
-        cart: [],
-        globalDiscount: '',
-        customerId: '',
+        id: draft ? `draft-${draft.id}` : (typeof crypto !== 'undefined' && 'randomUUID' in crypto ? crypto.randomUUID() : Math.random().toString(36).slice(2)),
+        dbId: draft?.id ?? null,
+        cart: (draft?.items ?? []).map((item) => ({
+            product: item.product,
+            quantity: Number(item.quantity),
+            unit_price: Number(item.unit_price),
+            discount: Number(item.discount || 0),
+        })),
+        globalDiscount: draft?.discount ? String(draft.discount) : '',
+        customerId: draft?.customer_id ? String(draft.customer_id) : '',
         payMode: 'cash',
         cashReceived: '',
     };
+}
+
+function makeInitialTickets(drafts: DraftSale[]): { tickets: Ticket[]; activeId: string } {
+    if (drafts.length > 0) {
+        const tickets = drafts.map((d) => makeTicket(d));
+        return { tickets, activeId: tickets[0].id };
+    }
+    const ticket = makeTicket();
+    return { tickets: [ticket], activeId: ticket.id };
 }
 
 function applyState<T>(value: T | ((prev: T) => T), prev: T): T {
@@ -141,6 +134,7 @@ export default function PosIndex({
     allowNegativeStock,
     canToggleNegativeStock,
     currency,
+    drafts,
 }: Props) {
     const { settings } = usePage<SharedData>().props;
     const cur = currency || settings?.currency || 'DZD';
@@ -156,7 +150,7 @@ export default function PosIndex({
     const [searchOpen, setSearchOpen] = useState(false);
     const [results, setResults] = useState<Product[]>([]);
     const [categoryId, setCategoryId] = useState<string>('');
-    const [initialTicketState] = useState<SavedTicketState>(() => loadSavedTickets());
+    const [initialTicketState] = useState(() => makeInitialTickets(drafts ?? []));
     const [tickets, setTickets] = useState<Ticket[]>(initialTicketState.tickets);
     const [activeId, setActiveId] = useState<string>(initialTicketState.activeId);
     const [error, setError] = useState<string | null>(null);
@@ -169,31 +163,76 @@ export default function PosIndex({
 
     const activeTicket = tickets.find((t) => t.id === activeId) ?? tickets[0];
     const activeTicketIndex = Math.max(0, tickets.findIndex((t) => t.id === activeTicket.id));
+    const saveTimers = useRef<Record<string, ReturnType<typeof setTimeout>>>({});
+    const dbIds = useRef<Record<string, number | null>>(Object.fromEntries(initialTicketState.tickets.map((t) => [t.id, t.dbId])));
+    const saving = useRef<Record<string, Promise<void> | null>>({});
 
-    // Keep unfinished sales on this browser so refreshes and page navigation do not erase them.
-    useEffect(() => {
-        try {
-            window.localStorage.setItem(POS_TICKETS_STORAGE_KEY, JSON.stringify({ tickets, activeId }));
-        } catch {
-            setNotice('Sauvegarde locale indisponible. Évitez de quitter cette page avant validation.');
-        }
-    }, [tickets, activeId]);
+    const csrf = () => (document.querySelector('meta[name="csrf-token"]') as HTMLMetaElement)?.content ?? '';
 
-    useEffect(() => {
-        const saveBeforeLeaving = () => {
+    const persistDraft = useCallback(async (ticket: Ticket) => {
+        const currentDbId = dbIds.current[ticket.id] ?? ticket.dbId ?? null;
+        if (ticket.cart.length === 0 && !currentDbId) return;
+
+        const run = async () => {
             try {
-                window.localStorage.setItem(POS_TICKETS_STORAGE_KEY, JSON.stringify({ tickets, activeId }));
+                if (ticket.cart.length === 0 && currentDbId) {
+                    await fetch(`/pos/drafts/${currentDbId}`, {
+                        method: 'DELETE',
+                        headers: { Accept: 'application/json', 'X-CSRF-TOKEN': csrf() },
+                    });
+                    dbIds.current[ticket.id] = null;
+                    setTickets((prev) => prev.map((t) => (t.id === ticket.id ? { ...t, dbId: null } : t)));
+                    return;
+                }
+
+                const res = await fetch('/pos/drafts', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json', Accept: 'application/json', 'X-CSRF-TOKEN': csrf() },
+                    body: JSON.stringify({
+                        draft_id: currentDbId,
+                        items: ticket.cart.map((l) => ({ product_id: l.product.id, quantity: l.quantity, unit_price: l.unit_price, discount: l.discount })),
+                        discount: canDiscount ? Number(ticket.globalDiscount || 0) : 0,
+                        customer_id: ticket.customerId ? Number(ticket.customerId) : null,
+                        cash_register_session_id: session?.id ?? null,
+                    }),
+                });
+                if (!res.ok) return;
+                const data = await res.json();
+                const draftId = (data.draft?.id as number | undefined) ?? null;
+                if (draftId) {
+                    dbIds.current[ticket.id] = draftId;
+                    setTickets((prev) => prev.map((t) => (t.id === ticket.id ? { ...t, dbId: draftId } : t)));
+                }
             } catch {
-                // The current page remains usable even if browser storage is unavailable.
+                // silent: next change will retry
             }
         };
 
-        window.addEventListener('beforeunload', saveBeforeLeaving);
-        return () => window.removeEventListener('beforeunload', saveBeforeLeaving);
-    }, [tickets, activeId]);
+        const prev = saving.current[ticket.id] ?? Promise.resolve();
+        const next = prev.then(run, run);
+        saving.current[ticket.id] = next;
+        await next;
+    }, [canDiscount, session?.id]);
+
+    const scheduleSave = useCallback((ticket: Ticket) => {
+        dbIds.current[ticket.id] = dbIds.current[ticket.id] ?? ticket.dbId ?? null;
+        if (saveTimers.current[ticket.id]) clearTimeout(saveTimers.current[ticket.id]);
+        saveTimers.current[ticket.id] = setTimeout(() => {
+            void persistDraft(ticket);
+        }, 700);
+    }, [persistDraft]);
+
+    useEffect(() => () => {
+        Object.values(saveTimers.current).forEach(clearTimeout);
+    }, []);
 
     const setActiveTicket = (updater: (ticket: Ticket) => Ticket) => {
-        setTickets((prev) => prev.map((t) => (t.id === activeTicket.id ? updater(t) : t)));
+        setTickets((prev) => prev.map((t) => {
+            if (t.id !== activeTicket.id) return t;
+            const next = updater(t);
+            scheduleSave(next);
+            return next;
+        }));
     };
 
     const cart = activeTicket.cart;
@@ -295,7 +334,13 @@ export default function PosIndex({
     const removeLine = (id: number) => setCart((prev) => prev.filter((l) => l.product.id !== id));
 
     const resetSale = () => {
-        setActiveTicket((t) => ({ ...t, cart: [], globalDiscount: '', customerId: '', payMode: 'cash', cashReceived: '' }));
+        const current = activeTicket;
+        const dbId = dbIds.current[current.id] ?? current.dbId;
+        if (dbId) {
+            void fetch(`/pos/drafts/${dbId}`, { method: 'DELETE', headers: { Accept: 'application/json', 'X-CSRF-TOKEN': csrf() } });
+        }
+        dbIds.current[current.id] = null;
+        setTickets((prev) => prev.map((t) => (t.id === current.id ? { ...makeTicket(), id: t.id } : t)));
         setError(null);
     };
 
@@ -306,11 +351,17 @@ export default function PosIndex({
     };
 
     const closeTicket = (id: string) => {
+        const ticket = tickets.find((t) => t.id === id);
+        const dbId = dbIds.current[id] ?? ticket?.dbId;
+        if (dbId) {
+            void fetch(`/pos/drafts/${dbId}`, { method: 'DELETE', headers: { Accept: 'application/json', 'X-CSRF-TOKEN': csrf() } });
+        }
+        delete dbIds.current[id];
         const remaining = tickets.filter((t) => t.id !== id);
         if (remaining.length === 0) {
-            const ticket = makeTicket();
-            setTickets([ticket]);
-            setActiveId(ticket.id);
+            const t = makeTicket();
+            setTickets([t]);
+            setActiveId(t.id);
         } else {
             setTickets(remaining);
             if (id === activeTicket.id) {
@@ -438,6 +489,7 @@ export default function PosIndex({
                     'X-CSRF-TOKEN': (document.querySelector('meta[name="csrf-token"]') as HTMLMetaElement)?.content ?? '',
                 },
                 body: JSON.stringify({
+                    draft_id: dbIds.current[activeTicket.id] ?? activeTicket.dbId,
                     items: cart.map((l) => ({ product_id: l.product.id, quantity: l.quantity, unit_price: l.unit_price, discount: l.discount })),
                     discount: gDiscount,
                     payments,
@@ -969,7 +1021,7 @@ export default function PosIndex({
                                     Ventes en cours
                                 </h2>
                                 <p className="text-muted-foreground mt-0.5 text-[11px]">
-                                    {tickets.length} brouillon{tickets.length > 1 ? 's' : ''} · sauvegarde automatique
+                                    {tickets.length} brouillon{tickets.length > 1 ? 's' : ''} · sauvegardé en base
                                 </p>
                             </div>
                             <button
@@ -1035,7 +1087,7 @@ export default function PosIndex({
 
                         <div className="border-t p-2.5">
                             <p className="text-muted-foreground text-[10px] leading-relaxed">
-                                Cliquez sur une ligne pour reprendre la vente. Les brouillons restent disponibles après actualisation ou navigation sur une autre page, sur ce navigateur.
+                                Cliquez sur une ligne pour reprendre la vente. Les brouillons sont enregistrés en base et restent disponibles après actualisation, changement de page ou redémarrage.
                             </p>
                         </div>
                     </aside>
