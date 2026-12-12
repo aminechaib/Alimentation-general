@@ -63,6 +63,48 @@ interface Ticket {
     cashReceived: string;
 }
 
+const POS_TICKETS_STORAGE_KEY = 'pos-open-tickets-v1';
+
+interface SavedTicketState {
+    tickets: Ticket[];
+    activeId: string;
+}
+
+function loadSavedTickets(): SavedTicketState {
+    const fallback = makeTicket();
+    if (typeof window === 'undefined') return { tickets: [fallback], activeId: fallback.id };
+
+    try {
+        const raw = window.localStorage.getItem(POS_TICKETS_STORAGE_KEY);
+        if (!raw) return { tickets: [fallback], activeId: fallback.id };
+
+        const saved = JSON.parse(raw) as Partial<SavedTicketState>;
+        const validTickets = Array.isArray(saved.tickets)
+            ? saved.tickets.filter((ticket): ticket is Ticket =>
+                Boolean(
+                    ticket &&
+                    typeof ticket.id === 'string' &&
+                    Array.isArray(ticket.cart) &&
+                    typeof ticket.globalDiscount === 'string' &&
+                    typeof ticket.customerId === 'string' &&
+                    ['cash', 'card', 'credit'].includes(ticket.payMode) &&
+                    typeof ticket.cashReceived === 'string'
+                )
+            )
+            : [];
+
+        if (validTickets.length === 0) return { tickets: [fallback], activeId: fallback.id };
+
+        const activeId = validTickets.some((ticket) => ticket.id === saved.activeId)
+            ? saved.activeId as string
+            : validTickets[0].id;
+
+        return { tickets: validTickets, activeId };
+    } catch {
+        return { tickets: [fallback], activeId: fallback.id };
+    }
+}
+
 function makeTicket(): Ticket {
     return {
         id: typeof crypto !== 'undefined' && 'randomUUID' in crypto ? crypto.randomUUID() : Math.random().toString(36).slice(2),
@@ -107,29 +149,48 @@ export default function PosIndex({
     const barcodeRef = useRef<HTMLInputElement>(null);
     const searchRef = useRef<HTMLInputElement>(null);
     const scannerRef = useRef<HTMLDivElement>(null);
-    const cartRef    = useRef<HTMLDivElement>(null);
-    const ticketsRef = useRef<HTMLDivElement>(null);
+    const cartRef = useRef<HTMLDivElement>(null);
 
     const [barcode, setBarcode] = useState('');
     const [query, setQuery] = useState('');
     const [searchOpen, setSearchOpen] = useState(false);
     const [results, setResults] = useState<Product[]>([]);
     const [categoryId, setCategoryId] = useState<string>('');
-    const [tickets, setTickets] = useState<Ticket[]>(() => [makeTicket()]);
-    const [activeId, setActiveId] = useState<string>(() => tickets[0].id);
+    const [initialTicketState] = useState<SavedTicketState>(() => loadSavedTickets());
+    const [tickets, setTickets] = useState<Ticket[]>(initialTicketState.tickets);
+    const [activeId, setActiveId] = useState<string>(initialTicketState.activeId);
     const [error, setError] = useState<string | null>(null);
     const [notice, setNotice] = useState<string | null>(null);
     const [submitting, setSubmitting] = useState(false);
     const [receipt, setReceipt] = useState<ReceiptSale | null>(null);
-    const [showSalesDay, setShowSalesDay] = useState(false);
     const [negativeStockAllowed, setNegativeStockAllowed] = useState(allowNegativeStock);
-    const [adminMode, setAdminMode] = useState(false);
-    const posRootRef = useRef<HTMLDivElement>(null);
     const [showRemise, setShowRemise] = useState(false);
     const [showSousTotal, setShowSousTotal] = useState(false);
 
     const activeTicket = tickets.find((t) => t.id === activeId) ?? tickets[0];
     const activeTicketIndex = Math.max(0, tickets.findIndex((t) => t.id === activeTicket.id));
+
+    // Keep unfinished sales on this browser so refreshes and page navigation do not erase them.
+    useEffect(() => {
+        try {
+            window.localStorage.setItem(POS_TICKETS_STORAGE_KEY, JSON.stringify({ tickets, activeId }));
+        } catch {
+            setNotice('Sauvegarde locale indisponible. Évitez de quitter cette page avant validation.');
+        }
+    }, [tickets, activeId]);
+
+    useEffect(() => {
+        const saveBeforeLeaving = () => {
+            try {
+                window.localStorage.setItem(POS_TICKETS_STORAGE_KEY, JSON.stringify({ tickets, activeId }));
+            } catch {
+                // The current page remains usable even if browser storage is unavailable.
+            }
+        };
+
+        window.addEventListener('beforeunload', saveBeforeLeaving);
+        return () => window.removeEventListener('beforeunload', saveBeforeLeaving);
+    }, [tickets, activeId]);
 
     const setActiveTicket = (updater: (ticket: Ticket) => Ticket) => {
         setTickets((prev) => prev.map((t) => (t.id === activeTicket.id ? updater(t) : t)));
@@ -438,26 +499,6 @@ export default function PosIndex({
         window.addEventListener('keydown', handler);
         return () => window.removeEventListener('keydown', handler);
     }, [receipt, closeReceipt]);
-useEffect(() => {
-    const key = 'pos-layout-order';
-    const saved = localStorage.getItem(key);
-    if (saved) {
-        const order = JSON.parse(saved) as ('scanner'|'cart'|'tickets')[];
-        if (order.includes('scanner')) scannerRef.current!.style.order = String(order.indexOf('scanner') + 1);
-        if (order.includes('cart'))    cartRef.current!.style.order    = String(order.indexOf('cart')    + 1);
-        if (order.includes('tickets')) ticketsRef.current!.style.order = String(order.indexOf('tickets') + 1);
-    }
-}, []);
-
-useEffect(() => {
-    const order = [
-        scannerRef.current?.getAttribute('data-order') || '1',
-        cartRef.current?.getAttribute('data-order')    || '2',
-        ticketsRef.current?.getAttribute('data-order') || '3',
-    ].filter(Boolean) as string[];
-    localStorage.setItem('pos-layout-order', JSON.stringify(order));
-}, [scannerRef, cartRef, ticketsRef]);
-
     useEffect(() => {
         const handler = (e: KeyboardEvent) => {
             if (receipt || submitting) return;
@@ -512,21 +553,20 @@ useEffect(() => {
             <Head title="Point de vente" />
             <div
                 className="bg-muted/40 relative flex flex-col gap-2 p-2 md:p-3 lg:h-[calc(100svh-4rem)] lg:overflow-hidden"
-                ref={posRootRef}
             >
                 {/* Top bar: session + scanner */}
-<div
-    ref={scannerRef}
-    className="flex shrink-0 items-center gap-2"
-    draggable
-    onDragStart={(e) => {
-        e.dataTransfer?.setData('text/plain', 'scanner');
-        scannerRef.current?.classList.add('dragging');
-    }}
-    onDragEnd={() => scannerRef.current?.classList.remove('dragging')}
-    data-order="1"
->
-                <div className="hidden shrink-0 items-center gap-1.5 text-xs sm:flex">
+                <div
+                    ref={scannerRef}
+                    className="flex shrink-0 items-center gap-2"
+                    draggable
+                    onDragStart={(e) => {
+                        e.dataTransfer?.setData('text/plain', 'scanner');
+                        scannerRef.current?.classList.add('dragging');
+                    }}
+                    onDragEnd={() => scannerRef.current?.classList.remove('dragging')}
+                    data-order="1"
+                >
+                    <div className="hidden shrink-0 items-center gap-1.5 text-xs sm:flex">
                         <span className={cn('size-2 rounded-full', session ? 'bg-emerald-500' : 'bg-amber-500')} />
                         {session ? (
                             <span className="font-medium">{session.register?.name ?? 'Caisse'}</span>
@@ -578,13 +618,13 @@ useEffect(() => {
 
                 {/* Status line */}
                 <div className="min-h-4 shrink-0 text-xs">
-                        {error ? (
+                    {error ? (
                         <p className="truncate text-red-600 dark:text-red-400">{error}</p>
                     ) : notice ? (
                         <p className="text-muted-foreground truncate">{notice}</p>
                     ) : (
                         <p className="text-muted-foreground truncate">
-                            EAN-13 uniquement — Entrée (panier vide) = encaisser · F1 = nouvelle vente · Page↑/↓ = changer de vente
+                            EAN-13 uniquement — Entrée (panier vide) = encaisser · F9 = nouvelle vente · Page↑/↓ = changer de vente
                         </p>
                     )}
                 </div>
@@ -662,16 +702,16 @@ useEffect(() => {
                 </div>
 
                 <div
-    ref={cartRef}
-    className="grid min-h-0 flex-1 gap-2 lg:grid-cols-[1fr_360px] xl:grid-cols-[1fr_400px]"
-    draggable
-    onDragStart={(e) => {
-        e.dataTransfer?.setData('text/plain', 'cart');
-        cartRef.current?.classList.add('dragging');
-    }}
-    onDragEnd={() => cartRef.current?.classList.remove('dragging')}
-    data-order="2"
->
+                    ref={cartRef}
+                    className="grid min-h-0 flex-1 gap-2 lg:grid-cols-[minmax(0,1fr)_300px_300px] 2xl:grid-cols-[minmax(0,1fr)_340px_340px]"
+                    draggable
+                    onDragStart={(e) => {
+                        e.dataTransfer?.setData('text/plain', 'cart');
+                        cartRef.current?.classList.add('dragging');
+                    }}
+                    onDragEnd={() => cartRef.current?.classList.remove('dragging')}
+                    data-order="2"
+                >
                     {/* Cart */}
                     <div className="bg-card flex min-h-0 flex-col overflow-hidden rounded-xl border">
                         <div className="flex shrink-0 items-center justify-between border-b px-3 py-2">
@@ -904,10 +944,10 @@ useEffect(() => {
                                 {submitting
                                     ? 'Validation…'
                                     : payMode === 'credit'
-                                      ? 'Vendre à crédit'
-                                      : payMode === 'card'
-                                        ? 'Payer par carte'
-                                        : 'Encaisser'}
+                                        ? 'Vendre à crédit'
+                                        : payMode === 'card'
+                                            ? 'Payer par carte'
+                                            : 'Encaisser'}
                                 <span className="text-2xl font-extrabold tabular-nums">{formatCurrency(total, cur)}</span>
                             </span>
                             <span className="text-primary-foreground/80 text-[10px] font-medium">
@@ -919,6 +959,86 @@ useEffect(() => {
                             Entrée (panier vide) encaisser · F2 recherche · F4 scanner · F8 vider · F9 nouvelle vente · Page↑/↓
                         </p>
                     </div>
+
+                    {/* Persistent side table for unfinished sales */}
+                    <aside className="bg-card flex min-h-[240px] min-w-0 flex-col overflow-hidden rounded-xl border lg:min-h-0">
+                        <div className="flex shrink-0 items-center justify-between border-b px-3 py-3">
+                            <div className="min-w-0">
+                                <h2 className="flex items-center gap-2 text-sm font-bold">
+                                    <ShoppingCart className="size-4" />
+                                    Ventes en cours
+                                </h2>
+                                <p className="text-muted-foreground mt-0.5 text-[11px]">
+                                    {tickets.length} brouillon{tickets.length > 1 ? 's' : ''} · sauvegarde automatique
+                                </p>
+                            </div>
+                            <button
+                                type="button"
+                                onClick={newTicket}
+                                className="bg-primary text-primary-foreground hover:bg-primary/90 flex shrink-0 items-center gap-1 rounded-md px-2.5 py-2 text-xs font-semibold"
+                                title="Mettre cette vente de côté et en créer une nouvelle"
+                            >
+                                <Plus className="size-3.5" /> Nouvelle
+                            </button>
+                        </div>
+
+                        <div className="min-h-0 flex-1 overflow-auto">
+                            <table className="w-full border-collapse text-xs">
+                                <thead className="bg-muted/60 sticky top-0 z-10">
+                                    <tr className="text-muted-foreground text-left">
+                                        <th className="px-2 py-2 font-semibold">Vente</th>
+                                        <th className="px-2 py-2 text-right font-semibold">Articles</th>
+                                        <th className="px-2 py-2 text-right font-semibold">Total</th>
+                                    </tr>
+                                </thead>
+                                <tbody>
+                                    {tickets.map((ticket, index) => {
+                                        const isActive = ticket.id === activeTicket.id;
+                                        return (
+                                            <tr
+                                                key={ticket.id}
+                                                className={cn(
+                                                    'border-t transition-colors',
+                                                    isActive ? 'bg-primary/10' : 'hover:bg-muted/70',
+                                                )}
+                                            >
+                                                <td colSpan={3} className="p-0">
+                                                    <button
+                                                        type="button"
+                                                        onClick={() => selectTicket(ticket.id)}
+                                                        aria-current={isActive ? 'true' : undefined}
+                                                        className="grid w-full grid-cols-[minmax(0,1fr)_64px_100px] items-center gap-2 px-2 py-3 text-left"
+                                                    >
+                                                        <span className="flex min-w-0 items-center gap-1.5">
+                                                            <span className={cn(
+                                                                'size-2 shrink-0 rounded-full',
+                                                                isActive ? 'bg-primary' : 'bg-muted-foreground/40',
+                                                            )} />
+                                                            <span className="truncate font-semibold">
+                                                                Vente {index + 1}{isActive ? ' · Active' : ''}
+                                                            </span>
+                                                        </span>
+                                                        <span className="text-right tabular-nums">
+                                                            {formatQuantity(ticketItemCount(ticket))}
+                                                        </span>
+                                                        <span className="text-right font-semibold tabular-nums">
+                                                            {formatCurrency(ticketTotal(ticket, canDiscount), cur)}
+                                                        </span>
+                                                    </button>
+                                                </td>
+                                            </tr>
+                                        );
+                                    })}
+                                </tbody>
+                            </table>
+                        </div>
+
+                        <div className="border-t p-2.5">
+                            <p className="text-muted-foreground text-[10px] leading-relaxed">
+                                Cliquez sur une ligne pour reprendre la vente. Les brouillons restent disponibles après actualisation ou navigation sur une autre page, sur ce navigateur.
+                            </p>
+                        </div>
+                    </aside>
                 </div>
             </div>
 
