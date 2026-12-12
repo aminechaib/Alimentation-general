@@ -125,8 +125,6 @@ export default function PosIndex({
     const [negativeStockAllowed, setNegativeStockAllowed] = useState(allowNegativeStock);
     const [adminMode, setAdminMode] = useState(false);
     const posRootRef = useRef<HTMLDivElement>(null);
-    const [editMode, setEditMode] = useState(false);
-    const [editStyles, setEditStyles] = useState({ fontSize: '16px', color: '#000000', backgroundColor: '#ffffff' });
     const [showRemise, setShowRemise] = useState(false);
     const [showSousTotal, setShowSousTotal] = useState(false);
 
@@ -566,63 +564,6 @@ useEffect(() => {
                                 {negativeStockAllowed ? 'ON' : 'OFF'}
                             </span>
                         </button>
-                    )}
-                    <button
-                        type="button"
-                        onClick={() => setEditMode(!editMode)}
-                        className="mr-2 rounded-md bg-gray-200 px-3 py-1 text-sm font-medium"
-                        title="Mode édition">
-                        Modifier
-                    </button>
-                    {editMode && (
-                        <div className="mt-2 space-y-2 max-w-xs">
-                            <label className="block text-xs text-muted-foreground">Taille police</label>
-                            <select
-                                value={editStyles.fontSize}
-                                onChange={(e) => setEditStyles({...editStyles, fontSize: e.target.value})}
-                                className="w-full rounded border px-1 py-1 text-xs"
-                            >
-                                <option value="12px">Petit</option>
-                                <option value="16px">Moyen</option>
-                                <option value="20px">Grand</option>
-                            </select>
-                            <label className="block text-xs text-muted-foreground">Couleur police</label>
-                            <input
-                                type="color"
-                                value={editStyles.color || '#000000'}
-                                onChange={(e) => setEditStyles({...editStyles, color: e.target.value})}
-                                className="w-8 h-8"
-                            />
-                            <label className="block text-xs text-muted-foreground">Couleur fond</label>
-                            <input
-                                type="color"
-                                value={editStyles.backgroundColor || '#ffffff'}
-                                onChange={(e) => setEditStyles({...editStyles, backgroundColor: e.target.value})}
-                                className="w-8 h-8"
-                            />
-                            <div className="flex justify-end space-x-2">
-                                <button
-                                    type="button"
-                                    onClick={() => {
-                                        if (posRootRef.current) {
-                                            const s = posRootRef.current.style;
-                                            s.fontSize = editStyles.fontSize;
-                                            s.color = editStyles.color;
-                                            s.backgroundColor = editStyles.backgroundColor;
-                                        }
-                                        setEditMode(false);
-                                    }}
-                                    className="rounded-md bg-primary px-2 py-1 text-sm text-white">
-                                    Appliquer
-                                </button>
-                                <button
-                                    type="button"
-                                    onClick={() => setEditMode(false)}
-                                    className="rounded-md bg-gray-300 px-2 py-1 text-sm">
-                                    Annuler
-                                </button>
-                            </div>
-                        </div>
                     )}
                     <button
                         type="button"
