@@ -21,6 +21,7 @@ interface Props {
         receipt_footer: string;
         receipt_width: string;
         allow_negative_stock: string;
+        allow_discount: string;
         low_stock_threshold: string;
     };
 }
@@ -124,6 +125,17 @@ export default function SettingsIndex({ settings }: Props) {
                             </label>
                             <p className="text-muted-foreground text-xs">
                                 Coché : les produits en rupture de stock (stock 0) peuvent être vendus. Décoché : la vente est bloquée.
+                            </p>
+                            <label className="flex items-center gap-2 rounded-lg border p-3 text-sm">
+                                <input
+                                    type="checkbox"
+                                    checked={form.data.settings.allow_discount === '1'}
+                                    onChange={(e) => update('allow_discount', e.target.checked ? '1' : '0')}
+                                />
+                                Autoriser les remises au point de vente
+                            </label>
+                            <p className="text-muted-foreground text-xs">
+                                Décoché : le contrôle de remise est masqué au POS et les remises ne sont pas appliquées.
                             </p>
                         </CardContent>
                     </Card>

@@ -24,6 +24,7 @@ export interface NavItem {
 
 export interface SharedData {
     name: string;
+    csrf_token?: string;
     auth: Auth;
     settings?: Record<string, string>;
     flash?: { success?: string; error?: string };

@@ -40,6 +40,8 @@ class PosController extends Controller
             ->latest('updated_at')
             ->get();
 
+        $discountEnabled = (string) \App\Models\Setting::get('allow_discount', '0') === '1';
+
         return Inertia::render('pos/index', [
             'categories' => Category::query()->where('is_active', true)->orderBy('name')->get(['id', 'name']),
             'customers' => Customer::query()->where('is_active', true)->orderBy('name')->get(['id', 'name', 'balance', 'credit_limit']),
@@ -48,7 +50,7 @@ class PosController extends Controller
             'myOpenSession' => $myOpenSession,
             'allowNegativeStock' => (string) \App\Models\Setting::get('allow_negative_stock', '0') === '1',
             'canToggleNegativeStock' => $user->can('settings.manage'),
-            'canDiscount' => $user->can('sales.discount'),
+            'canDiscount' => $discountEnabled && $user->can('sales.discount'),
             'currency' => \App\Models\Setting::get('currency', 'DZD'),
             'drafts' => $drafts->map(fn (Sale $sale) => $this->serializeDraft($sale))->values(),
         ]);

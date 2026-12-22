@@ -13,7 +13,7 @@ class SettingController extends Controller
 {
     private const ALLOWED = [
         'shop_name', 'shop_address', 'shop_phone', 'shop_email', 'currency', 'vat_rate',
-        'receipt_footer', 'receipt_width', 'allow_negative_stock', 'low_stock_threshold',
+        'receipt_footer', 'receipt_width', 'allow_negative_stock', 'allow_discount', 'low_stock_threshold',
     ];
 
     public function index(): Response
@@ -28,6 +28,7 @@ class SettingController extends Controller
             'receipt_footer' => 'Merci de votre visite',
             'receipt_width' => '80',
             'allow_negative_stock' => '0',
+            'allow_discount' => '0',
             'low_stock_threshold' => '0',
         ];
 

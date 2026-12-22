@@ -30,7 +30,8 @@ class SaleService
         $userId ??= auth()->id();
         $user = auth()->user();
 
-        $canDiscount = $user?->can('sales.discount') ?? false;
+        $discountEnabled = (string) Setting::get('allow_discount', '0') === '1';
+        $canDiscount = $discountEnabled && ($user?->can('sales.discount') ?? false);
         $allowNegative = (string) Setting::get('allow_negative_stock', '0') === '1';
 
         return DB::transaction(function () use ($data, $userId, $canDiscount, $allowNegative) {
@@ -215,7 +216,8 @@ class SaleService
     {
         $userId ??= auth()->id();
         $user = auth()->user();
-        $canDiscount = $user?->can('sales.discount') ?? false;
+        $discountEnabled = (string) Setting::get('allow_discount', '0') === '1';
+        $canDiscount = $discountEnabled && ($user?->can('sales.discount') ?? false);
 
         return DB::transaction(function () use ($data, $userId, $canDiscount, $draft) {
             if (! $draft && ! empty($data['draft_id'])) {

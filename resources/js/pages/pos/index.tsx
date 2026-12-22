@@ -113,10 +113,10 @@ function applyState<T>(value: T | ((prev: T) => T), prev: T): T {
     return typeof value === 'function' ? (value as (p: T) => T)(prev) : value;
 }
 
-function ticketTotal(ticket: Ticket, canDiscount: boolean): number {
+function ticketTotal(ticket: Ticket, canDiscount: boolean, applyDiscount: boolean): number {
     const subtotal = ticket.cart.reduce((sum, l) => sum + l.unit_price * l.quantity, 0);
     const lineDiscount = ticket.cart.reduce((sum, l) => sum + Number(l.discount || 0), 0);
-    const globalDiscount = canDiscount ? Number(ticket.globalDiscount || 0) : 0;
+    const globalDiscount = canDiscount && applyDiscount ? Number(ticket.globalDiscount || 0) : 0;
 
     return Math.max(0, Math.round((subtotal - lineDiscount - globalDiscount) * 100) / 100);
 }
@@ -158,7 +158,7 @@ export default function PosIndex({
     const [submitting, setSubmitting] = useState(false);
     const [receipt, setReceipt] = useState<ReceiptSale | null>(null);
     const [negativeStockAllowed, setNegativeStockAllowed] = useState(allowNegativeStock);
-    const [showRemise, setShowRemise] = useState(false);
+    const [showRemise, setShowRemise] = useState(() => initialTicketState.tickets.some((t) => Number(t.globalDiscount) > 0));
     const [showSousTotal, setShowSousTotal] = useState(false);
 
     const activeTicket = tickets.find((t) => t.id === activeId) ?? tickets[0];
@@ -169,6 +169,25 @@ export default function PosIndex({
 
     const csrf = () => (document.querySelector('meta[name="csrf-token"]') as HTMLMetaElement)?.content ?? '';
 
+    const jsonFetch = useCallback(async (url: string, init: RequestInit = {}) => {
+        const res = await fetch(url, {
+            credentials: 'same-origin',
+            ...init,
+            headers: {
+                Accept: 'application/json',
+                'X-Requested-With': 'XMLHttpRequest',
+                ...(init.body ? { 'Content-Type': 'application/json' } : {}),
+                'X-CSRF-TOKEN': csrf(),
+                ...(init.headers ?? {}),
+            },
+        });
+        if (res.status === 419) {
+            window.location.reload();
+            throw new Error('Session expirée. Actualisation...');
+        }
+        return res;
+    }, []);
+
     const persistDraft = useCallback(async (ticket: Ticket) => {
         const currentDbId = dbIds.current[ticket.id] ?? ticket.dbId ?? null;
         if (ticket.cart.length === 0 && !currentDbId) return;
@@ -176,22 +195,18 @@ export default function PosIndex({
         const run = async () => {
             try {
                 if (ticket.cart.length === 0 && currentDbId) {
-                    await fetch(`/pos/drafts/${currentDbId}`, {
-                        method: 'DELETE',
-                        headers: { Accept: 'application/json', 'X-CSRF-TOKEN': csrf() },
-                    });
+                    await jsonFetch(`/pos/drafts/${currentDbId}`, { method: 'DELETE' });
                     dbIds.current[ticket.id] = null;
                     setTickets((prev) => prev.map((t) => (t.id === ticket.id ? { ...t, dbId: null } : t)));
                     return;
                 }
 
-                const res = await fetch('/pos/drafts', {
+                const res = await jsonFetch('/pos/drafts', {
                     method: 'POST',
-                    headers: { 'Content-Type': 'application/json', Accept: 'application/json', 'X-CSRF-TOKEN': csrf() },
                     body: JSON.stringify({
                         draft_id: currentDbId,
                         items: ticket.cart.map((l) => ({ product_id: l.product.id, quantity: l.quantity, unit_price: l.unit_price, discount: l.discount })),
-                        discount: canDiscount ? Number(ticket.globalDiscount || 0) : 0,
+                        discount: canDiscount && showRemise ? Number(ticket.globalDiscount || 0) : 0,
                         customer_id: ticket.customerId ? Number(ticket.customerId) : null,
                         cash_register_session_id: session?.id ?? null,
                     }),
@@ -212,7 +227,7 @@ export default function PosIndex({
         const next = prev.then(run, run);
         saving.current[ticket.id] = next;
         await next;
-    }, [canDiscount, session?.id]);
+    }, [canDiscount, jsonFetch, session?.id, showRemise]);
 
     const scheduleSave = useCallback((ticket: Ticket) => {
         dbIds.current[ticket.id] = dbIds.current[ticket.id] ?? ticket.dbId ?? null;
@@ -265,13 +280,8 @@ export default function PosIndex({
         setNegativeStockAllowed(next);
         setError(null);
         try {
-            const res = await fetch('/pos/allow-negative-stock', {
+            const res = await jsonFetch('/pos/allow-negative-stock', {
                 method: 'POST',
-                headers: {
-                    'Content-Type': 'application/json',
-                    Accept: 'application/json',
-                    'X-CSRF-TOKEN': (document.querySelector('meta[name="csrf-token"]') as HTMLMetaElement)?.content ?? '',
-                },
                 body: JSON.stringify({ allow: next }),
             });
             if (!res.ok) {
@@ -280,7 +290,8 @@ export default function PosIndex({
                 return;
             }
             flashNotice(next ? 'Vente de produits à stock 0 activée.' : 'Vente de produits à stock 0 bloquée.');
-        } catch {
+        } catch (e) {
+            if (e instanceof Error && e.message === 'Session expirée. Actualisation...') return;
             setNegativeStockAllowed(!next);
             setError('Erreur réseau.');
         } finally {
@@ -292,10 +303,15 @@ export default function PosIndex({
         const params = new URLSearchParams();
         if (q) params.set('q', q);
         if (cat) params.set('category_id', cat);
-        const res = await fetch(`/pos/products?${params.toString()}`, { headers: { Accept: 'application/json' } });
-        const data = await res.json();
-        setResults(data.products ?? []);
-    }, []);
+        try {
+            const res = await jsonFetch(`/pos/products?${params.toString()}`);
+            if (!res.ok) return;
+            const data = await res.json();
+            setResults(data.products ?? []);
+        } catch {
+            // ignore (stale session reload handled by jsonFetch)
+        }
+    }, [jsonFetch]);
 
     useEffect(() => {
         const t = setTimeout(() => fetchProducts(query, categoryId), 200);
@@ -337,7 +353,7 @@ export default function PosIndex({
         const current = activeTicket;
         const dbId = dbIds.current[current.id] ?? current.dbId;
         if (dbId) {
-            void fetch(`/pos/drafts/${dbId}`, { method: 'DELETE', headers: { Accept: 'application/json', 'X-CSRF-TOKEN': csrf() } });
+            void jsonFetch(`/pos/drafts/${dbId}`, { method: 'DELETE' });
         }
         dbIds.current[current.id] = null;
         setTickets((prev) => prev.map((t) => (t.id === current.id ? { ...makeTicket(), id: t.id } : t)));
@@ -354,7 +370,7 @@ export default function PosIndex({
         const ticket = tickets.find((t) => t.id === id);
         const dbId = dbIds.current[id] ?? ticket?.dbId;
         if (dbId) {
-            void fetch(`/pos/drafts/${dbId}`, { method: 'DELETE', headers: { Accept: 'application/json', 'X-CSRF-TOKEN': csrf() } });
+            void jsonFetch(`/pos/drafts/${dbId}`, { method: 'DELETE' });
         }
         delete dbIds.current[id];
         const remaining = tickets.filter((t) => t.id !== id);
@@ -407,7 +423,7 @@ export default function PosIndex({
 
     const subtotal = useMemo(() => cart.reduce((sum, l) => sum + l.unit_price * l.quantity, 0), [cart]);
     const lineDiscount = useMemo(() => cart.reduce((sum, l) => sum + Number(l.discount || 0), 0), [cart]);
-    const gDiscount = canDiscount ? Number(globalDiscount || 0) : 0;
+    const gDiscount = canDiscount && showRemise ? Number(globalDiscount || 0) : 0;
     const total = Math.max(0, Math.round((subtotal - lineDiscount - gDiscount) * 100) / 100);
     const itemCount = useMemo(() => cart.reduce((sum, l) => sum + l.quantity, 0), [cart]);
     const selectedCustomer = customers.find((c) => String(c.id) === customerId);
@@ -481,13 +497,8 @@ export default function PosIndex({
 
         setSubmitting(true);
         try {
-            const res = await fetch('/pos/checkout', {
+            const res = await jsonFetch('/pos/checkout', {
                 method: 'POST',
-                headers: {
-                    'Content-Type': 'application/json',
-                    Accept: 'application/json',
-                    'X-CSRF-TOKEN': (document.querySelector('meta[name="csrf-token"]') as HTMLMetaElement)?.content ?? '',
-                },
                 body: JSON.stringify({
                     draft_id: dbIds.current[activeTicket.id] ?? activeTicket.dbId,
                     items: cart.map((l) => ({ product_id: l.product.id, quantity: l.quantity, unit_price: l.unit_price, discount: l.discount })),
@@ -497,7 +508,7 @@ export default function PosIndex({
                     cash_register_session_id: session.id,
                 }),
             });
-            const data = await res.json();
+            const data = await res.json().catch(() => ({}));
             if (!res.ok) {
                 const msg = data.errors ? Object.values(data.errors).flat().join(' ') : data.message || 'Erreur lors de la vente.';
                 setError(msg as string);
@@ -506,8 +517,10 @@ export default function PosIndex({
             setReceipt(data.sale);
             completeActiveTicket();
             fetchProducts('', categoryId);
-        } catch {
-            setError('Erreur réseau. Réessayez.');
+        } catch (e) {
+            if (!(e instanceof Error) || e.message !== 'Session expirée. Actualisation...') {
+                setError('Erreur réseau. Réessayez.');
+            }
         } finally {
             setSubmitting(false);
         }
@@ -683,27 +696,43 @@ export default function PosIndex({
 
                 {/* Toggle remise & sous-total */}
                 <div className="flex shrink-0 items-center gap-2 pb-1">
+                    {canDiscount && (
+                        <button
+                            type="button"
+                            role="switch"
+                            aria-checked={showRemise}
+                            onClick={() => {
+                                const next = !showRemise;
+                                setShowRemise(next);
+                                if (!next) setGlobalDiscount('');
+                            }}
+                            className={cn(
+                                'flex items-center gap-2 rounded-md border px-2 py-1 text-xs font-medium',
+                                showRemise ? 'border-primary/40 bg-primary/10 text-primary' : 'hover:bg-muted',
+                            )}
+                            title={showRemise ? 'Désactiver la remise' : 'Activer la remise'}
+                        >
+                            Remise
+                            <span className={cn('inline-flex h-4 w-7 items-center rounded-full p-0.5 transition-colors', showRemise ? 'bg-primary' : 'bg-muted-foreground/30')}>
+                                <span className={cn('size-3 rounded-full bg-white shadow-sm transition-transform', showRemise ? 'translate-x-3' : 'translate-x-0')} />
+                            </span>
+                        </button>
+                    )}
                     <button
                         type="button"
-                        onClick={() => setShowRemise(!showRemise)}
-                        className={cn(
-                            'flex items-center gap-1 rounded-md border px-2 py-1 text-xs font-medium',
-                            showRemise ? 'bg-primary/10 text-primary' : 'hover:bg-muted',
-                        )}
-                        title={showRemise ? 'Cacher la remise' : 'Afficher la remise'}
-                    >
-                        <Minus className="size-3" /> Remise
-                    </button>
-                    <button
-                        type="button"
+                        role="switch"
+                        aria-checked={showSousTotal}
                         onClick={() => setShowSousTotal(!showSousTotal)}
                         className={cn(
-                            'flex items-center gap-1 rounded-md border px-2 py-1 text-xs font-medium',
-                            showSousTotal ? 'bg-primary/10 text-primary' : 'hover:bg-muted',
+                            'flex items-center gap-2 rounded-md border px-2 py-1 text-xs font-medium',
+                            showSousTotal ? 'border-primary/40 bg-primary/10 text-primary' : 'hover:bg-muted',
                         )}
-                        title={showSousTotal ? 'Cacher le sous-total' : 'Afficher le sous-total'}
+                        title={showSousTotal ? 'Masquer le sous-total' : 'Afficher le sous-total'}
                     >
-                        <Minus className="size-3" /> Sous-total
+                        Sous-total
+                        <span className={cn('inline-flex h-4 w-7 items-center rounded-full p-0.5 transition-colors', showSousTotal ? 'bg-primary' : 'bg-muted-foreground/30')}>
+                            <span className={cn('size-3 rounded-full bg-white shadow-sm transition-transform', showSousTotal ? 'translate-x-3' : 'translate-x-0')} />
+                        </span>
                     </button>
                 </div>
 
@@ -727,7 +756,7 @@ export default function PosIndex({
                             >
                                 <span>Vente {index + 1}</span>
                                 <span className="text-muted-foreground font-medium">{formatQuantity(ticketItemCount(ticket))} art.</span>
-                                <span className="tabular-nums">{formatCurrency(ticketTotal(ticket, canDiscount), cur)}</span>
+                                <span className="tabular-nums">{formatCurrency(ticketTotal(ticket, canDiscount, showRemise), cur)}</span>
                             </button>
                             {tickets.length > 1 && (
                                 <button
@@ -1074,7 +1103,7 @@ export default function PosIndex({
                                                             {formatQuantity(ticketItemCount(ticket))}
                                                         </span>
                                                         <span className="text-right font-semibold tabular-nums">
-                                                            {formatCurrency(ticketTotal(ticket, canDiscount), cur)}
+                                                            {formatCurrency(ticketTotal(ticket, canDiscount, showRemise), cur)}
                                                         </span>
                                                     </button>
                                                 </td>
